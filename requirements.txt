@@ -1,0 +1,9 @@
+streamlit
+langchain-google-genai
+langgraph
+langchain-core
+pydantic
+python-dotenv
+black
+fpdf
+streamlit_lottie
