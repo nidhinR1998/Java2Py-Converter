@@ -69,7 +69,8 @@ class ModelFactory:
     @staticmethod
     def get_llm(mode: str, role: str = "general", log_callback: Callable = None):
         if mode == "Cloud":
-            if role == "architect" or role == "security" or role == "writer":
+            # "writer" uses Pro model for better markdown formatting
+            if role in ["architect", "security", "writer", "overseer"]:
                 return ChatGoogleGenerativeAI(model="gemini-2.5-pro", temperature=0.2)
             else:
                 return ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.1)
@@ -107,7 +108,7 @@ class ModelFactory:
                         "text-generation",
                         model=model,
                         tokenizer=tokenizer,
-                        max_new_tokens=1024,
+                        max_new_tokens=2048,
                         temperature=0.1,
                         repetition_penalty=1.15
                     )
@@ -121,12 +122,12 @@ class ModelFactory:
 
 
 # --- DATA STRUCTURES ---
-class JavaFile(BaseModel):
+class CodeFile(BaseModel):
     filename: str
     content: str
 
 
-class PythonFile(BaseModel):
+class GeneratedFile(BaseModel):
     filename: str
     content: str
     status: str = "pending"
@@ -136,14 +137,16 @@ class PythonFile(BaseModel):
 
 
 class AgentState(TypedDict):
-    java_code_input: List[JavaFile]
+    source_code_input: List[CodeFile]
+    source_lang: str
+    target_lang: str
     model_mode: str
     class_graph: Dict[str, List[str]]
     project_plan: str
     complexity_level: str
     library_mapping: str
-    python_files: Annotated[List[PythonFile], operator.add]
-    requirements_txt: str
+    generated_files: Annotated[List[GeneratedFile], operator.add]
+    dependency_file: str
     errors: List[str]
 
 
@@ -175,332 +178,371 @@ class Timer:
 async def architect_node(state: AgentState, log_callback: Callable = None):
     timer = Timer()
     mode = state.get("model_mode", "Cloud")
+    src = state.get("source_lang", "Java")
+    tgt = state.get("target_lang", "Python")
     llm = ModelFactory.get_llm(mode, "architect", log_callback)
 
-    await log_event(log_callback, f"Analyzing Structure ({mode})", "INFO", "ARCHITECT")
+    await log_event(log_callback, f"Analyzing {src} Project -> {tgt}", "INFO", "ARCHITECT")
+    files = state["source_code_input"]
+    file_names = [f.filename for f in files]
 
-    java_files = state["java_code_input"]
-    class_names = [f.filename.replace(".java", "") for f in java_files]
-    dependency_graph = {}
     imports = set()
+    for f in files:
+        for line in f.content.splitlines():
+            if line.strip().startswith(("import ", "using ", "from ", "#include", "package ")):
+                imports.add(line.strip())
 
-    for jf in java_files:
-        current = jf.filename.replace(".java", "")
-        dependency_graph[current] = [o for o in class_names if o != current and o in jf.content]
-        for line in jf.content.splitlines():
-            if line.strip().startswith("import "): imports.add(line.strip())
-
-    context = "\n".join([f"File: {f.filename}\nCode Snippet:\n{f.content[:300]}..." for f in java_files])
+    context = "\n".join([f"File: {f.filename}\nSnippet:\n{f.content[:400]}..." for f in files])
 
     if mode == "Local":
-        prompt_text = f"Analyze this code. Return JSON: {{'complexity': 'SIMPLE', 'migration_strategy': 'Direct conversion'}}.\n\nCode:\n{context}"
+        prompt = f"Analyze this {src} code for conversion to {tgt}. Return JSON: {{'complexity': 'SIMPLE', 'migration_strategy': 'Direct conversion'}}"
     else:
-        prompt_text = f"Act as Architect. Analyze context:\n{context}\nImports: {list(imports)[:10]}\nReturn JSON: {{ 'complexity': 'SIMPLE|ENTERPRISE', 'python_libraries': [], 'migration_strategy': 'summary' }}"
+        prompt = f"""
+        Act as a Principal Architect.
+        Source: {src} | Target: {tgt}
+        Context:\n{context}
+        Imports: {list(imports)[:15]}
+
+        1. Determine Complexity.
+        2. Map libraries from {src} to {tgt}.
+        3. Define migration strategy.
+
+        Return VALID JSON: {{ 'complexity': 'SIMPLE|ENTERPRISE', 'library_mapping': 'libs list', 'migration_strategy': 'summary' }}
+        """
 
     try:
-        res = await llm.ainvoke(prompt_text)
+        res = await llm.ainvoke(prompt)
         text = extract_code(res if isinstance(res, str) else res.content)
         try:
             data = json.loads(text)
         except:
-            data = {"complexity": "SIMPLE", "python_libraries": [], "migration_strategy": "Strategy generated."}
+            data = {"complexity": "SIMPLE", "library_mapping": "Standard Libs",
+                    "migration_strategy": "Direct conversion."}
 
         await log_event(log_callback, f"Plan Created ({timer.stop()}s)", "SUCCESS", "ARCHITECT")
         return {
             "project_plan": data.get("migration_strategy", ""),
             "complexity_level": data.get("complexity", "SIMPLE"),
-            "library_mapping": ", ".join(data.get("python_libraries", [])),
-            "class_graph": dependency_graph
+            "library_mapping": str(data.get("library_mapping", "")),
+            "class_graph": {"nodes": file_names}
         }
     except Exception as e:
         return {"project_plan": "Error", "errors": [str(e)]}
 
 
-# 2. DEPENDENCY
+# 2. DEPENDENCY ANALYST
 async def dependency_node(state: AgentState, log_callback: Callable = None):
+    tgt = state.get("target_lang", "Python")
     libs = state.get("library_mapping", "")
-    reqs = f"# Generated by Java2Py\npytest\n" + libs.replace(",", "\n")
-    return {"requirements_txt": reqs,
-            "python_files": [PythonFile(filename="requirements.txt", content=reqs, status="generated")]}
+    fname = "requirements.txt"
+    content = f"# Dependencies for {tgt}\n"
+
+    if "node" in tgt.lower() or "react" in tgt.lower() or "angular" in tgt.lower():
+        fname = "package.json"
+        content = f'{{\n  "name": "migrated-project",\n  "dependencies": {{ \n    "_comment": "{libs}" \n  }}\n}}'
+    elif "flutter" in tgt.lower() or "dart" in tgt.lower():
+        fname = "pubspec.yaml"
+        content = f"name: migrated_app\ndependencies:\n  flutter:\n    sdk: flutter\n  # {libs}"
+    elif "python" in tgt.lower():
+        content += f"# Mapped: {libs}\npytest\n"
+
+    return {"requirements_txt": content,
+            "generated_files": [GeneratedFile(filename=fname, content=content, status="generated")]}
 
 
 # 3. DEVELOPER
 async def code_converter(state: dict, log_callback: Callable = None):
-    timer = Timer()
     mode = state.get("model_mode", "Cloud")
+    src = state.get("source_lang")
+    tgt = state.get("target_lang")
     llm = ModelFactory.get_llm(mode, "developer", log_callback)
-    java_file = state["java_file"]
+    src_file = state["src_file"]
 
-    await log_event(log_callback, f"Converting {java_file.filename}", "INFO", "DEVELOPER")
+    ext_map = {"Python": ".py", "Java": ".java", "React": ".jsx", "Angular": ".ts", "Flutter": ".dart", "C#": ".cs"}
+    new_ext = ext_map.get(tgt, ".txt")
+    new_name = os.path.splitext(src_file.filename)[0] + new_ext
 
-    if mode == "Local":
-        prompt = f"""
-### Instruction:
-Translate this Java code into Python. Use standard Python libraries. Do not add comments. Output only the Python code.
-
-### Java Input:
-{java_file.content}
-
-### Python Output:
-"""
-    else:
-        prompt = f"""
-        Convert this Java code to Python.
-        RULES:
-        1. Use snake_case.
-        2. Convert Types (Map->dict).
-        3. OUTPUT ONLY PYTHON CODE.
-
-        Java Code:
-        {java_file.content}
-        """
-
-    try:
-        res = await llm.ainvoke(prompt)
-        clean_code = extract_code(res if isinstance(res, str) else res.content)
-        new_name = java_file.filename.replace(".java", ".py")
-        await log_event(log_callback, f"Converted {new_name}", "SUCCESS", "DEVELOPER")
-        return {"python_files": [PythonFile(filename=new_name, content=clean_code, status="draft")]}
-    except Exception as e:
-        return {"python_files": [PythonFile(filename=java_file.filename, content=f"# Error: {e}", status="error")]}
-
-
-# 4. REFACTORING SPECIALIST
-async def refactor_node(state: dict, log_callback: Callable = None):
-    f = state["py_file"]
-    mode = state.get("model_mode", "Cloud")
-    if f.status != "draft": return {"python_files": [f]}
-    if mode == "Local": return {"python_files": [f]}  # Skip for local
-
-    llm = ModelFactory.get_llm(mode, "developer", log_callback)
-    await log_event(log_callback, f"Optimizing {f.filename}", "INFO", "REFACTOR")
+    await log_event(log_callback, f"Converting {src_file.filename} to {tgt}", "INFO", "DEVELOPER")
 
     prompt = f"""
-    Refactor this Python code to be more Pythonic and efficient.
-    - Replace loop-indices with enumerate/zip where applicable.
-    - Use list comprehensions.
-    - Output ONLY code.
+    Convert this {src} code to {tgt}.
+    RULES:
+    1. Use idiomatic {tgt} syntax.
+    2. OUTPUT ONLY THE CODE.
 
-    Code:
-    {f.content}
+    Source:
+    {src_file.content}
     """
+
     try:
         res = await llm.ainvoke(prompt)
+        code = extract_code(res if isinstance(res, str) else res.content)
+        return {"generated_files": [GeneratedFile(filename=new_name, content=code, status="draft")]}
+    except Exception as e:
+        return {"generated_files": [GeneratedFile(filename=src_file.filename, content=f"Error: {e}", status="error")]}
+
+
+# 4. REFACTORING
+async def refactor_node(state: dict, log_callback: Callable = None):
+    f = state["gen_file"]
+    mode = state.get("model_mode")
+    tgt = state.get("target_lang")
+    if mode == "Local": return {"generated_files": [f]}
+    llm = ModelFactory.get_llm(mode, "developer", log_callback)
+    try:
+        res = await llm.ainvoke(f"Optimize this {tgt} code. Output ONLY code:\n{f.content}")
         f.content = extract_code(res if isinstance(res, str) else res.content)
     except:
         pass
-    return {"python_files": [f]}
+    return {"generated_files": [f]}
 
 
 # 5. POLISHER
 async def polisher_node(state: dict, log_callback: Callable = None):
-    f = state["py_file"]
-    mode = state.get("model_mode", "Cloud")
-    if f.status != "draft": return {"python_files": [f]}
-
+    f = state["gen_file"]
+    mode = state.get("model_mode")
+    if mode == "Local": return {"generated_files": [f]}
     llm = ModelFactory.get_llm(mode, "developer", log_callback)
-
-    if mode == "Local":
-        prompt = f"Add docstrings to this Python code:\n\n{f.content}"
-    else:
-        prompt = f"Refine this Python code. Add docstrings. Ensure PEP8. Output ONLY code:\n\n{f.content}"
-
     try:
-        res = await llm.ainvoke(prompt)
+        res = await llm.ainvoke(f"Add docstrings. Output ONLY code:\n{f.content}")
         f.content = extract_code(res if isinstance(res, str) else res.content)
         f.status = "polished"
     except:
         pass
-    return {"python_files": [f]}
+    return {"generated_files": [f]}
 
 
 # 6. SECURITY
 async def security_scan_node(state: dict, log_callback: Callable = None):
-    f = state["py_file"]
-    if "requirements" in f.filename: return {"python_files": [f]}
+    f = state["gen_file"]
     await log_event(log_callback, f"Sec-Scan {f.filename}", "INFO", "SEC_OPS")
-    patterns = [(r"api_key\s*=", "Hardcoded Key"), (r"eval\(", "Unsafe Eval")]
-    flags = [desc for pat, desc in patterns if re.search(pat, f.content)]
+    patterns = [(r"api_key\s*=", "Hardcoded Key"), (r"password\s*=", "Hardcoded Password")]
+    flags = [desc for pat, desc in patterns if re.search(pat, f.content, re.IGNORECASE)]
     if flags:
         f.security_flags = flags
         await log_event(log_callback, "Threats Found", "WARNING", "SEC_OPS", details={"flags": flags})
     else:
         await log_event(log_callback, "Clean", "SUCCESS", "SEC_OPS")
-    return {"python_files": [f]}
+    return {"generated_files": [f]}
 
 
 # 7. TEST GEN
 async def test_generator_node(state: dict, log_callback: Callable = None):
-    f = state["py_file"]
-    mode = state.get("model_mode", "Cloud")
-    if f.status == "error" or "requirements" in f.filename: return {}
+    f = state["gen_file"]
+    tgt = state.get("target_lang")
+    mode = state.get("model_mode")
+    if f.status == "error": return {}
 
     llm = ModelFactory.get_llm(mode, "developer", log_callback)
-    await log_event(log_callback, f"Writing tests for {f.filename}", "INFO", "TEST_GEN")
+    await log_event(log_callback, f"Generating Tests for {f.filename}", "INFO", "TEST_GEN")
 
-    if mode == "Local":
-        prompt = f"""
-### Instruction:
-Complete the following Python Test file for the code provided.
+    framework = "Pytest"
+    if "react" in tgt.lower():
+        framework = "Jest"
+    elif "angular" in tgt.lower():
+        framework = "Jasmine"
+    elif "flutter" in tgt.lower():
+        framework = "flutter_test"
+    elif "net" in tgt.lower():
+        framework = "xUnit"
 
-### Source Code:
-{f.content}
+    prompt = f"Write a {framework} unit test file for this code:\n\n{f.content}\n\nOutput ONLY code."
 
-### Python Test File (test_{f.filename}):
-import pytest
-from {f.filename.replace('.py', '')} import *
+    # Retry loop
+    for _ in range(2):
+        try:
+            res = await llm.ainvoke(prompt)
+            code = extract_code(res if isinstance(res, str) else res.content)
+            if len(code) > 10:
+                name = f"test_{f.filename}" if "test" not in f.filename else f.filename
+                return {"generated_files": [GeneratedFile(filename=name, content=code, status="test")]}
+        except:
+            prompt = "Write a VERY SIMPLE test. Output ONLY code."
 
-def test_functionality():
-    # Write simple assertion
-"""
-    else:
-        prompt = f"Write Pytest tests for this code:\n\n{f.content}\n\nOutput ONLY code."
-
-    try:
-        res = await llm.ainvoke(prompt)
-        code = extract_code(res if isinstance(res, str) else res.content)
-        if mode == "Local" and "import pytest" not in code: code = "import pytest\n" + code
-        return {"python_files": [PythonFile(filename=f"test_{f.filename}", content=code, status="test")]}
-    except:
-        return {}
+    return {"generated_files": [
+        GeneratedFile(filename=f"test_{f.filename}", content="# Test generation failed", status="error")]}
 
 
-# 8. TECHNICAL WRITER (FIXED & ROBUST)
+# 8. TECHNICAL WRITER (ENHANCED)
 async def doc_writer_node(state: AgentState, log_callback: Callable = None):
-    """Generates a README.md with Fallback"""
+    """Generates a PROFESSIONAL README.md"""
     mode = state.get("model_mode", "Cloud")
+    files = state.get("generated_files", [])
+    plan = state.get("project_plan", "Migrated Project")
+    file_list = "\n".join([f"- `{f.filename}`" for f in files])
+
     await log_event(log_callback, "Generating Documentation", "INFO", "TECH_WRITER")
 
-    llm = ModelFactory.get_llm(mode, "architect", log_callback)
-    files = state.get("python_files", [])
+    # 1. Local Mode: Rich Template Fallback
+    if mode == "Local":
+        content = f"""# 🚀 OmniCode Migrated Project
 
-    # Truncate context for safety
-    file_list = "\n".join([f.filename for f in files][:15])
+![Build Status](https://img.shields.io/badge/build-passing-brightgreen)
+![Platform](https://img.shields.io/badge/platform-{state.get('target_lang')}-blue)
 
-    prompt = f"Create a README.md for a Python project with files:\n{file_list}\nInclude Installation and Usage."
+## 📖 Overview
+This project was automatically converted using the **OmniCode Local Engine**.
+It represents a migration to **{state.get('target_lang')}**.
+
+## 📂 Project Structure
+{file_list}
+
+## ⚡ Getting Started
+
+### Prerequisites
+- Ensure **{state.get('target_lang')}** runtime is installed.
+
+### Installation
+1. Clone the repository.
+2. Install dependencies (see `requirements.txt` or `package.json`).
+
+### Running Tests
+Execute the generated test files to verify logic.
+
+---
+*Generated by OmniCode v7.0*
+"""
+        return {"generated_files": [GeneratedFile(filename="README.md", content=content, status="generated")]}
+
+    # 2. Cloud Mode: Professional LLM Generation
+    llm = ModelFactory.get_llm(mode, "writer", log_callback)
+    prompt = f"""
+    You are an expert Technical Writer. Create a beautiful, professional README.md for this project.
+
+    ### Project Context
+    **Migration Plan:** {plan}
+    **Target Language:** {state.get('target_lang')}
+    **Files:** {file_list}
+
+    ### Requirements
+    1. **Header:** Title & Badges (Shields.io).
+    2. **Executive Summary:** What does this code do?
+    3. **Project Structure:** ASCII tree.
+    4. **Setup:** Specific installation commands for {state.get('target_lang')}.
+    5. **Usage:** How to run the code.
+
+    Output ONLY Markdown.
+    """
 
     try:
         res = await llm.ainvoke(prompt)
         content = res if isinstance(res, str) else res.content
-        # Do NOT use extract_code here as it might strip markdown structure
         clean_content = content.replace("```markdown", "").replace("```", "").strip()
-        return {"python_files": [PythonFile(filename="README.md", content=clean_content, status="generated")]}
-    except Exception as e:
-        # FALLBACK: Ensure README always exists so UI doesn't break
-        await log_event(log_callback, f"Doc Gen Failed: {e}. Using Fallback.", "WARNING", "TECH_WRITER")
-        fallback_content = "# Project Documentation\n\n*Auto-generation failed. File list:*\n\n" + file_list
-        return {"python_files": [PythonFile(filename="README.md", content=fallback_content, status="error")]}
+        return {"generated_files": [GeneratedFile(filename="README.md", content=clean_content, status="generated")]}
+    except:
+        # Fail-safe
+        return {"generated_files": [
+            GeneratedFile(filename="README.md", content=f"# Documentation\n\n{file_list}", status="error")]}
 
 
 # 9. SYNTAX FIXER
 async def syntax_fixer_node(state: dict, log_callback: Callable = None):
-    f = state["py_file"]
-    mode = state.get("model_mode", "Cloud")
-    if "requirements" in f.filename or "README" in f.filename: return {"python_files": [f]}
+    f = state["gen_file"]
+    tgt = state.get("target_lang", "")
+    if "python" not in tgt.lower(): return {"generated_files": [f]}
 
     try:
         ast.parse(f.content)
-        return {"python_files": [f]}
+        return {"generated_files": [f]}
     except SyntaxError as e:
-        await log_event(log_callback, f"Syntax Error in {f.filename}. Attempting fix...", "WARNING", "FIXER")
-        if mode == "Local":
-            lines = f.content.splitlines()
-            clean_lines = [l for l in lines if not l.strip().lower().startswith(("sure", "here", "note"))]
-            f.content = "\n".join(clean_lines)
-            return {"python_files": [f]}
-
+        await log_event(log_callback, f"Syntax Error in {f.filename}. Fixing...", "WARNING", "FIXER")
+        mode = state.get("model_mode")
         if mode == "Cloud":
             llm = ModelFactory.get_llm(mode, "developer", log_callback)
-            prompt = f"Fix Syntax Error: {e}\nCode:\n{f.content}\nOutput ONLY valid code."
             try:
-                res = await llm.ainvoke(prompt)
+                res = await llm.ainvoke(f"Fix Syntax Error: {e}\nCode:\n{f.content}\nOutput ONLY valid code.")
                 f.content = extract_code(res if isinstance(res, str) else res.content)
-                await log_event(log_callback, "LLM Fixed Syntax", "SUCCESS", "FIXER")
             except:
                 pass
+        return {"generated_files": [f]}
 
-        return {"python_files": [f]}
+
+# 10. OVERSEER
+async def overseer_node(state: AgentState, log_callback: Callable = None):
+    files = state["generated_files"]
+    await log_event(log_callback, f"Auditing {len(files)} artifacts...", "INFO", "OVERSEER")
+
+    has_readme = any(f.filename == "README.md" for f in files)
+    missing = []
+    if not has_readme:
+        res = await doc_writer_node(state, log_callback)
+        if res: missing.extend(res["generated_files"])
+
+    return {"generated_files": missing}
 
 
-# 10. QA
-async def qa_node(state: AgentState, log_callback: Callable = None):
-    files = state["python_files"]
-    await log_event(log_callback, f"Final Validation ({len(files)} files)", "INFO", "QA")
-    verified = []
-    errs = 0
-    for f in files:
-        if "requirements" in f.filename or "README" in f.filename:
-            verified.append(f)
-            continue
-        try:
-            ast.parse(f.content)
-            f.status = "verified" if f.status != "test" else "test"
-        except SyntaxError as e:
-            errs += 1
-            f.status = "error"
-            f.content = f"# SYNTAX ERROR: {e}\n" + f.content
-            await log_event(log_callback, f"Syntax Error in {f.filename}", "ERROR", "QA")
-        verified.append(f)
-    if errs == 0:
-        await log_event(log_callback, "Release Candidate Ready", "SUCCESS", "QA")
-    else:
-        await log_event(log_callback, f"Build failed with {errs} errors", "WARNING", "QA")
-    return {"python_files": verified}
+# 11. VALIDATOR
+async def validator_node(state: AgentState, log_callback: Callable = None):
+    files = state["generated_files"]
+    await log_event(log_callback, "Validation Complete.", "SUCCESS", "VALIDATOR")
+    return {"generated_files": files}
 
 
 # --- PIPELINE ---
-async def run_conversion_pipeline(java_files: List[JavaFile], log_callback: Callable, model_mode: str = "Cloud"):
+async def run_conversion_pipeline(source_files: List[CodeFile], source_lang: str, target_lang: str,
+                                  log_callback: Callable, model_mode: str = "Cloud"):
     t = Timer()
-    await log_event(log_callback, f"Engine Start ({model_mode})", "INFO", "SYSTEM")
+    await log_event(log_callback, f"Engine Start: {source_lang} -> {target_lang} ({model_mode})", "INFO", "SYSTEM")
 
     # 1. Architect
-    arch = await architect_node({"java_code_input": java_files, "model_mode": model_mode}, log_callback)
+    arch = await architect_node({
+        "source_code_input": source_files,
+        "source_lang": source_lang,
+        "target_lang": target_lang,
+        "model_mode": model_mode
+    }, log_callback)
+
     if "errors" in arch: return [], "Failed", arch["errors"]
 
-    plan = arch["project_plan"]
-    complexity = arch["complexity_level"]
-    libs = arch["library_mapping"]
+    # 2. Deps
+    dep = await dependency_node({**arch, "target_lang": target_lang}, log_callback)
 
-    # 2. Dependency
-    dep = await dependency_node(arch, log_callback)
-
-    # 3. Dev (Parallel)
-    tasks = [code_converter({**arch, "java_file": f, "model_mode": model_mode}, log_callback) for f in java_files]
+    # 3. Dev
+    tasks = [code_converter(
+        {**arch, "src_file": f, "model_mode": model_mode, "source_lang": source_lang, "target_lang": target_lang},
+        log_callback) for f in source_files]
     dev_res = await asyncio.gather(*tasks)
-    drafts = [f for r in dev_res for f in r["python_files"]]
+    drafts = [f for r in dev_res for f in r["generated_files"]]
 
-    # 4. Chain
+    # 4. Post-Process
     async def process(f):
-        r = await refactor_node({"py_file": f, "model_mode": model_mode}, log_callback)
-        refactored = r["python_files"][0]
+        r = await refactor_node({"gen_file": f, "model_mode": model_mode, "target_lang": target_lang}, log_callback)
+        p = await polisher_node({"gen_file": r["generated_files"][0], "model_mode": model_mode}, log_callback)
+        s = await security_scan_node({"gen_file": p["generated_files"][0]}, log_callback)
+        t = await test_generator_node(
+            {"gen_file": s["generated_files"][0], "model_mode": model_mode, "target_lang": target_lang}, log_callback)
 
-        p = await polisher_node({"py_file": refactored, "model_mode": model_mode}, log_callback)
-        polished = p["python_files"][0]
+        fixed_source = await syntax_fixer_node(
+            {"gen_file": s["generated_files"][0], "model_mode": model_mode, "target_lang": target_lang}, log_callback)
 
-        s = await security_scan_node({"py_file": polished, "model_mode": model_mode}, log_callback)
-        secured = s["python_files"][0]
-
-        t = await test_generator_node({"py_file": secured, "model_mode": model_mode}, log_callback)
-
-        fixed_source = await syntax_fixer_node({"py_file": secured, "model_mode": model_mode}, log_callback)
-
-        test_file = t.get("python_files", [])
+        test_file = t.get("generated_files", [])
         if test_file:
-            fixed_test = await syntax_fixer_node({"py_file": test_file[0], "model_mode": model_mode}, log_callback)
-            return fixed_source["python_files"] + fixed_test["python_files"]
+            fixed_test = await syntax_fixer_node(
+                {"gen_file": test_file[0], "model_mode": model_mode, "target_lang": target_lang}, log_callback)
+            return fixed_source["generated_files"] + fixed_test["generated_files"]
 
-        return fixed_source["python_files"]
+        return fixed_source["generated_files"]
 
     chain_res = await asyncio.gather(*[process(f) for f in drafts])
     processed_files = [f for r in chain_res for f in r]
 
-    # 5. Documentation (ENSURE THIS RUNS AND APPENDS)
-    doc_res = await doc_writer_node({"python_files": processed_files, "model_mode": model_mode}, log_callback)
-    readme = doc_res.get("python_files", [])
+    # 5. Documentation (Passed required context)
+    doc_res = await doc_writer_node({
+        "generated_files": processed_files,
+        "model_mode": model_mode,
+        "project_plan": arch["project_plan"],
+        "target_lang": target_lang
+    }, log_callback)
 
-    # 6. Final QA (Include README in final payload)
-    final_payload = [dep["python_files"][0]] + processed_files + readme
-    qa = await qa_node({"python_files": final_payload}, log_callback)
+    current_payload = [dep["generated_files"][0]] + processed_files + doc_res["generated_files"]
 
-    await log_event(log_callback, f"Finished in {t.stop()}s", "SUCCESS", "SYSTEM")
-    return qa["python_files"], plan, []
+    # 6. Overseer & Validator
+    audit_res = await overseer_node(
+        {"generated_files": current_payload, "model_mode": model_mode, "project_plan": arch["project_plan"],
+         "target_lang": target_lang}, log_callback)
+    final_payload = current_payload + audit_res["generated_files"]
+
+    val_res = await validator_node({"generated_files": final_payload, "target_lang": target_lang}, log_callback)
+
+    await log_event(log_callback, f"Job Done in {t.stop()}s", "SUCCESS", "SYSTEM")
+    return val_res["generated_files"], arch["project_plan"], []

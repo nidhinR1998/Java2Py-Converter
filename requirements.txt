@@ -7,3 +7,4 @@ python-dotenv
 black
 fpdf
 streamlit_lottie
+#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
